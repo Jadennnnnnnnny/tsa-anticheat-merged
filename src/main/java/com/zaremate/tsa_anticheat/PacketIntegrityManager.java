@@ -7,8 +7,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
@@ -20,7 +18,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import net.neoforged.fml.loading.FMLPaths;
 
 public final class PacketIntegrityManager {
-    private static final String DOMAIN = "tsa-anticheat:packet-integrity:v1";
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final HexFormat HEX = HexFormat.of();
 
@@ -36,7 +33,7 @@ public final class PacketIntegrityManager {
             String challenge = randomChallenge();
             snapshot.onServer(() -> {
                 PENDING.put(snapshot.uuid(), new PendingCheck(challenge,
-                        System.currentTimeMillis(), snapshot, requester));
+                        System.currentTimeMillis(), snapshot, requester, 1));
                 PacketDistributor.sendToPlayer(player, new PacketIntegrityChallengePayload(challenge));
             });
         });
@@ -53,33 +50,10 @@ public final class PacketIntegrityManager {
 
     private static Result processResponse(PlayerSnapshot player, PendingCheck pending,
                                          PacketIntegrityResponsePayload response, long receivedAt) {
-        if (pending == null) {
-            return Result.NO_CHECK;
-        }
-
-        long elapsed = receivedAt - pending.createdAt();
-
-        if (elapsed > TsaAnticheatConfig.packetCheckTimeoutMillis()) {
-            finish(player, pending, Result.TIMEOUT,
-                    "response arrived after " +
-                    TsaAnticheatConfig.packetCheckTimeoutText());
-            return Result.TIMEOUT;
-        }
-
-        if (!constantTimeEquals(pending.challenge(), response.challenge())) {
-            finish(player, pending, Result.MODIFIED, "challenge was modified");
-            return Result.MODIFIED;
-        }
-
-        String expected = createResponse(player.uuid(), pending.challenge());
-
-        if (!constantTimeEquals(expected, response.response())) {
-            finish(player, pending, Result.MODIFIED, "response hash was modified");
-            return Result.MODIFIED;
-        }
-
-        finish(player, pending, Result.PASS, "challenge and response matched");
-        return Result.PASS;
+        return PacketIntegrityChecks.evaluateResponse(player.uuid(), pending, response.challenge(), response.response(), receivedAt,
+                TsaAnticheatConfig.packetCheckTimeoutMillis(),
+                reason -> retryOrTimeout(pending, reason),
+                (result, reason) -> finish(player, pending, result, reason));
     }
 
     private static final java.util.concurrent.atomic.AtomicBoolean EXPIRING =
@@ -93,7 +67,7 @@ public final class PacketIntegrityManager {
                 if (now - pending.createdAt() > TsaAnticheatConfig.packetCheckTimeoutMillis()
                         && PENDING.remove(uuid, pending)) {
                     String reason = "no response received within " + TsaAnticheatConfig.packetCheckTimeoutText();
-                    finish(pending.player(), pending, Result.TIMEOUT, reason);
+                    retryOrTimeout(pending, reason);
                 }
             });
             return null;
@@ -103,13 +77,27 @@ public final class PacketIntegrityManager {
         });
     }
 
+    private static void retryOrTimeout(PendingCheck pending, String reason) {
+        PacketIntegrityChecks.onTimeout(pending, reason, check -> {
+            // Reuse the challenge so a delayed response to an earlier send remains valid.
+            // Start the next timeout only when the server actually sends the retry.
+            pending.player().onServer(() -> {
+                PendingCheck retry = pending.nextAttempt(System.currentTimeMillis());
+                if (PENDING.putIfAbsent(pending.player().uuid(), retry) == null) {
+                    PacketDistributor.sendToPlayer(pending.player().connection(),
+                            new PacketIntegrityChallengePayload(retry.challenge()));
+                }
+            });
+        }, (result, detail) -> finish(pending.player(), pending, result, detail));
+    }
+
     static void clear() {
         PENDING.clear();
         EXPIRING.set(false);
     }
 
     public static String createResponse(UUID playerUuid, String challenge) {
-        return sha256(DOMAIN + "|" + playerUuid + "|" + challenge);
+        return PacketIntegrityChecks.createResponse(playerUuid, challenge);
     }
 
     private static void finish(
@@ -135,24 +123,17 @@ public final class PacketIntegrityManager {
     private static void publishResult(PlayerSnapshot player, Result result, String reason, UUID requester) {
         String playerName = player.name();
         UUID playerUuid = player.uuid();
-        String message = "Packet integrity check for " + playerName + ": " + result;
-        if (result == Result.MODIFIED) {
-            message += " (" + reason + ")";
-        }
-
         // Automatic login packet checks stay quiet for bypassed staff.
-        // Explicit /tsa packet checks always publish their result.
-        boolean broadcast = requester != null || !player.bypass();
-        player.publish(requester, "[TSA] " + message, "[TSA Anticheat] " + message, broadcast);
+        // Successful checks remain in history and console only.
+        PacketIntegrityChecks.publishNotifications(result, requester, player.bypass(),
+                broadcast -> player.publish(requester, "[TSA] " + messageFor(playerName, result, reason),
+                        "[TSA Anticheat] " + messageFor(playerName, result, reason), broadcast),
+                () -> DiscordWebhook.send(playerName, playerUuid.toString(), result.name(), reason));
+    }
 
-        if (result == Result.MODIFIED || result == Result.TIMEOUT) {
-            DiscordWebhook.send(
-                    playerName,
-                    playerUuid.toString(),
-                    result.name(),
-                    reason
-            );
-        }
+    private static String messageFor(String playerName, Result result, String reason) {
+        return "Packet integrity check for " + playerName + ": " + result
+                + (result == Result.MODIFIED ? " (" + reason + ")" : "");
     }
 
     private static void writeResult(
@@ -191,31 +172,20 @@ public final class PacketIntegrityManager {
         return HEX.formatHex(challenge);
     }
 
-    private static String sha256(String value) {
-        try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-
-            return HEX.formatHex(
-                    digest.digest(value.getBytes(StandardCharsets.UTF_8))
-            );
-        } catch (NoSuchAlgorithmException exception) {
-            throw new IllegalStateException("SHA-256 is unavailable", exception);
-        }
-    }
-
-    private static boolean constantTimeEquals(String first, String second) {
-        return MessageDigest.isEqual(
-                first.getBytes(StandardCharsets.UTF_8),
-                second.getBytes(StandardCharsets.UTF_8)
-        );
-    }
-
     public record PendingCheck(
             String challenge,
             long createdAt,
             PlayerSnapshot player,
-            UUID requester
+            UUID requester,
+            int attempt
     ) {
+        boolean canRetry() {
+            return attempt < 3;
+        }
+
+        PendingCheck nextAttempt(long sentAt) {
+            return new PendingCheck(challenge, sentAt, player, requester, attempt + 1);
+        }
     }
 
     public enum Result {

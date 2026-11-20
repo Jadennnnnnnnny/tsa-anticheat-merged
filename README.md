@@ -165,7 +165,7 @@ Results are:
 
 - `PASS` — challenge and response matched.
 - `MODIFIED` — the challenge or response was changed.
-- `TIMEOUT` — no valid response was received within 5 seconds.
+- `TIMEOUT` — all three attempts timed out (5 seconds per attempt by default).
 
 Results are appended to:
 
@@ -173,7 +173,7 @@ Results are appended to:
 config/tsa_anticheat/<player-uuid>.txt
 ```
 
-Failed packet checks (`MODIFIED` and `TIMEOUT`) and blacklisted resource-pack detections can optionally be sent to a Discord webhook. Successful `PASS` checks do not send webhook notifications. Packet results are still broadcast to staff/operators. The default common configuration is:
+Failed packet checks (`MODIFIED` and `TIMEOUT`) and blacklisted resource-pack detections can optionally be sent to a Discord webhook. Successful `PASS` checks do not send webhook notifications. Only failed packet results are sent to chat; successful checks are saved in history and logged to the console. The default common configuration is:
 
 ```toml
 webhook_enabled = false
@@ -185,14 +185,14 @@ login_check_delay_seconds = 5
 packet_check_timeout_seconds = 5
 ```
 
-Set `webhook_enabled = true` and provide `webhook_url` to enable Discord notifications. The packet-integrity response timeout defaults to 5 seconds and can be configured from 1 to 300 seconds.
+Set `webhook_enabled = true` and provide `webhook_url` to enable Discord notifications. The packet-integrity response timeout defaults to 5 seconds per attempt and can be configured from 1 to 300 seconds. TSA makes up to three attempts before reporting a timeout to chat and Discord; intermediate timeouts are silent.
 
 
 
 The `command_permission` controls access to all `/tsa` commands. Players with permission level 3 always have access. By default, grant the LuckPerms node `tsa_anticheat.command`.
 ## Staff bypass
 
-Grant `tsa.bypass` through LuckPerms (for example, `/lp group admin permission set tsa.bypass true`). This exempts a player from new TSA kicks and tempbans. It does not override an existing ban already recorded by Punish. Automatic join-scan enforcement notifications and automatic packet-check broadcasts are suppressed for bypassed staff. The scans can still run and detections can still be recorded. Explicit `/tsa detect <player>` and `/tsa packetcheck <player>` continue reporting their results. OP level alone does not grant `tsa.bypass`.
+Grant `tsa.bypass` through LuckPerms (for example, `/lp group admin permission set tsa.bypass true`). This exempts a player from new TSA kicks and tempbans. It does not override an existing ban already recorded by Punish. Automatic join-scan enforcement notifications and automatic packet-check broadcasts are suppressed for bypassed staff. The scans can still run and detections can still be recorded. Explicit `/tsa detect <player>` and failed `/tsa packetcheck <player>` checks continue reporting their results. OP level alone does not grant `tsa.bypass`.
 
 ## Current detection command
 
